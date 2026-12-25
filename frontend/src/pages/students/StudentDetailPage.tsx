@@ -8,6 +8,7 @@ import DetailRows from '../../components/DetailRows';
 import StudentDialog from '../../components/people/StudentDialog';
 import LoginCard from '../../components/people/LoginCard';
 import StudentBadgeShelf from '../../components/badges/StudentBadgeShelf';
+import StudentSkillProgressTab from './StudentSkillProgressTab';
 import {
   createStudentLogin,
   deleteStudent,
@@ -150,6 +151,10 @@ export default function StudentDetailPage() {
             }}
           />
         </Stack>
+      </Box>
+
+      <Box sx={{ mt: 2 }}>
+        <StudentSkillProgressTab classes={student.classes} />
       </Box>
 
       <Card sx={{ mt: 2 }}>

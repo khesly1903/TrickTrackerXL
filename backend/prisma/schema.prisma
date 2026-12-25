@@ -1,0 +1,525 @@
+// TrickTracker schema. Curriculum / tracker / badge models are ported from
+// squadXL (keep them in sync with the squadXL session when they change).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  ADMIN // academy owner / manager
+  INSTRUCTOR // coach
+  STUDENT
+}
+
+model Academy {
+  id          String  @id @default(uuid())
+  name        String
+  logoUrl     String?
+  // Logo for dark backgrounds (certificates can use either as the medal).
+  logoDarkUrl String?
+  // IANA timezone (e.g. "Europe/Istanbul") for date-based things like monthly goals.
+  timezone    String  @default("UTC")
+  isActive    Boolean @default(true)
+
+  users       User[]
+  classes     Class[]
+  students    Student[]
+  instructors Instructor[]
+  curricula   Curriculum[]
+  badges      BadgeDefinition[]
+  badgeImages BadgeImage[]
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+}
+
+model User {
+  id        String  @id @default(uuid())
+  academyId String
+  academy   Academy @relation(fields: [academyId], references: [id], onDelete: Cascade)
+  role      Role
+
+  // Admins / instructors sign in with email; students with a username (no email needed).
+  // Both are stored lowercase and are unique across all academies.
+  email        String? @unique
+  username     String? @unique
+  passwordHash String
+
+  firstName String
+  lastName  String
+
+  isActive    Boolean   @default(true)
+  lastLoginAt DateTime? @db.Timestamptz
+
+  refreshTokens RefreshToken[]
+  skillUpdates  StudentClassSkill[]        @relation("SkillUpdatedBy")
+  skillHistory  StudentClassSkillHistory[] @relation("SkillHistoryBy")
+  // Portal profile behind a STUDENT / INSTRUCTOR login (admins have none).
+  student       Student?
+  instructor    Instructor?
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  @@index([academyId, role])
+}
+
+// One row per signed-in device. The refresh JWT carries the row id as `jti`;
+// only a SHA-256 hash of the token is stored.
+model RefreshToken {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String
+  expiresAt DateTime @db.Timestamptz
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// ---------------------------------------------------------------------------
+// Core: classes, students, instructors, enrollments. Kept deliberately small;
+// names follow squadXL (name / surname) so ported tracker / badge code fits.
+// Rows with history are archived (isActive = false), not deleted.
+// ---------------------------------------------------------------------------
+
+model Class {
+  id        String  @id @default(uuid())
+  academyId String
+  academy   Academy @relation(fields: [academyId], references: [id], onDelete: Cascade)
+
+  name         String
+  levelNumber  Int?
+  // Free text, e.g. "Mon & Wed 17:00". No session / attendance system.
+  scheduleText String?
+  isActive     Boolean @default(true)
+
+  // One live-linked curriculum per class. Changing it wipes the class's skill
+  // progress (earned badges stay).
+  curriculumId String?
+  curriculum   Curriculum? @relation(fields: [curriculumId], references: [id], onDelete: SetNull)
+
+  instructors    Instructor[]
+  studentClasses StudentClass[]
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  @@index([academyId, isActive])
+}
+
+model Student {
+  id        String  @id @default(uuid())
+  academyId String
+  academy   Academy @relation(fields: [academyId], references: [id], onDelete: Cascade)
+  // Optional student-portal login (username + password).
+  userId    String? @unique
+  user      User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  name     String
+  surname  String
+  dob      DateTime? @db.Date
+  isActive Boolean   @default(true)
+
+  // Plain contact info; there are no parent / contact accounts.
+  phone         String?
+  email         String?
+  guardianName  String?
+  guardianPhone String?
+  notes         String?
+
+  studentClasses StudentClass[]
+  badgeAwards    BadgeAward[]
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  @@index([academyId, isActive])
+}
+
+model Instructor {
+  id        String  @id @default(uuid())
+  academyId String
+  academy   Academy @relation(fields: [academyId], references: [id], onDelete: Cascade)
+  // Optional instructor-portal login (email + password).
+  userId    String? @unique
+  user      User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  name     String
+  surname  String
+  phone    String?
+  email    String?
+  isActive Boolean @default(true)
+
+  classes Class[]
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  @@index([academyId, isActive])
+}
+
+// Enrollment. Removing a student from a class only deactivates the row, so
+// re-enrolling brings their skill progress back.
+model StudentClass {
+  id         String   @id @default(uuid())
+  studentId  String
+  student    Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  classId    String
+  class      Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
+  isActive   Boolean  @default(true)
+  // First enrollment; re-enrolling keeps it (badge "within N days" counts from here).
+  enrolledAt DateTime @default(now()) @db.Timestamptz
+
+  studentClassSkills StudentClassSkill[]
+
+  @@unique([studentId, classId])
+  @@index([classId, isActive])
+}
+
+// ---------------------------------------------------------------------------
+// Curriculum library (ported from squadXL — keep in sync with flip-34).
+// Stages / skills with student progress are archived (archivedAt), not deleted.
+// ---------------------------------------------------------------------------
+
+enum SkillType {
+  SKILL
+  TRICK
+}
+
+enum CurriculumLockMode {
+  STRICT // backend refuses raising a locked item
+  SOFT // lock icon + warning only
+  OFF
+}
+
+enum MeasureUnit {
+  SECONDS
+  REPS
+  METERS
+}
+
+model Curriculum {
+  id                  String             @id @default(uuid())
+  academyId           String
+  academy             Academy            @relation(fields: [academyId], references: [id], onDelete: Cascade)
+  name                String
+  description         String?
+  isActive            Boolean            @default(true)
+  lockMode            CurriculumLockMode @default(SOFT)
+  // Certificate colour group (key of CERTIFICATE_COLOR_SETS); its certificates pick a level of it.
+  certificateColorSet String?
+
+  stages  CurriculumStage[]
+  classes Class[]
+  badges  BadgeDefinition[]
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  @@index([academyId])
+}
+
+model CurriculumStage {
+  id            String     @id @default(uuid())
+  curriculumId  String
+  curriculum    Curriculum @relation(fields: [curriculumId], references: [id], onDelete: Cascade)
+  name          String
+  description   String?
+  order         Int        @default(0)
+  archivedAt    DateTime?  @db.Timestamptz
+  // Stage unlocks once this % of the previous stage's live items are Mastered.
+  // 0 = always open.
+  unlockPercent Int        @default(0)
+
+  skills CurriculumSkill[]
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  @@index([curriculumId])
+}
+
+model CurriculumSkill {
+  id          String          @id @default(uuid())
+  stageId     String
+  stage       CurriculumStage @relation(fields: [stageId], references: [id], onDelete: Cascade)
+  name        String
+  description String?
+  type        SkillType
+  order       Int             @default(0)
+  archivedAt  DateTime?       @db.Timestamptz
+  // Set = a measured item (handstand hold in seconds, reps…); trackers record values.
+  measureUnit MeasureUnit?
+  // Measured items: recording a value ≥ this marks the item Mastered.
+  targetValue Float?
+
+  studentClassSkills StudentClassSkill[]
+  prerequisites      CurriculumSkillPrerequisite[] @relation("SkillPrerequisites")
+  dependents         CurriculumSkillPrerequisite[] @relation("SkillDependents")
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  @@index([stageId])
+}
+
+// Linear chain: inside a stage every live item requires the previous one at
+// Mastered (rebuilt by linkStagesInOrder on add / remove / reorder).
+model CurriculumSkillPrerequisite {
+  id              String          @id @default(uuid())
+  skillId         String
+  skill           CurriculumSkill @relation("SkillPrerequisites", fields: [skillId], references: [id], onDelete: Cascade)
+  requiresSkillId String
+  requiresSkill   CurriculumSkill @relation("SkillDependents", fields: [requiresSkillId], references: [id], onDelete: Cascade)
+  requiredStatus  Int             @default(3)
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  @@unique([skillId, requiresSkillId])
+  @@index([requiresSkillId])
+}
+
+// ---------------------------------------------------------------------------
+// Skill progress per enrollment. Status 0 unset · 1 not there yet ·
+// 2 getting there · 3 mastered. squadXL stores updatedBy as Instructor; here it
+// is the User (admins track too and have no Instructor profile).
+// ---------------------------------------------------------------------------
+
+model StudentClassSkill {
+  id String @id @default(uuid())
+
+  studentClassId    String
+  studentClass      StudentClass    @relation(fields: [studentClassId], references: [id], onDelete: Cascade)
+  curriculumSkillId String
+  curriculumSkill   CurriculumSkill @relation(fields: [curriculumSkillId], references: [id], onDelete: Cascade)
+
+  status      Int       @default(0)
+  note        String?
+  // Measured items: best recorded value (higher is better) and when.
+  bestValue   Float?
+  bestValueAt DateTime? @db.Timestamptz
+  achievedAt  DateTime? @db.Timestamptz
+  updatedById String?
+  updatedBy   User?     @relation("SkillUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  history StudentClassSkillHistory[]
+  goals   StudentSkillGoal[]
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  @@unique([studentClassId, curriculumSkillId])
+}
+
+model StudentClassSkillHistory {
+  id      String            @id @default(uuid())
+  skillId String
+  skill   StudentClassSkill @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  fromStatus Int?
+  toStatus   Int
+  note       String?
+  // A measurement recorded with this update (measured items only).
+  value      Float?
+
+  updatedById String?
+  updatedBy   User?   @relation("SkillHistoryBy", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  @@index([skillId])
+}
+
+// Monthly skill goal: "work on this item in YYYY-MM" for one enrollment.
+model StudentSkillGoal {
+  id             String            @id @default(uuid())
+  skillId        String
+  skill          StudentClassSkill @relation(fields: [skillId], references: [id], onDelete: Cascade)
+  // Denormalised from skill.studentClassId for per-enrollment / per-class month reads.
+  studentClassId String
+
+  // "YYYY-MM"
+  monthKey String
+
+  assignedById String?
+  assignedAt   DateTime @default(now()) @db.Timestamptz
+
+  // Soft-removed so the month's history can still show it; re-assigning clears it.
+  removedAt   DateTime? @db.Timestamptz
+  removedById String?
+
+  @@unique([skillId, monthKey])
+  @@index([studentClassId, monthKey])
+}
+
+// ---------------------------------------------------------------------------
+// Badges + certificates (ported from squadXL — keep in sync with flip-34).
+// TrickTracker: student badges only, skill-based goals only, no MONTH scope.
+// ---------------------------------------------------------------------------
+
+enum BadgeAudience {
+  STUDENT
+}
+
+enum BadgeKind {
+  BADGE
+  CERTIFICATE
+}
+
+enum BadgeScope {
+  STAGE
+  CLASS
+  GLOBAL
+}
+
+enum BadgeGoalType {
+  // params: { percent, itemType: ALL|SKILL|TRICK, withinDays? (from enrollment), perStage? (CLASS: every stage) }
+  MASTERED_PERCENT
+  // params: { skillId }
+  SKILL_MASTERED
+  // params: { level }
+  MIN_LEVEL
+  // params: { skillId, value } — best recorded value of a measured item ≥ value
+  MEASUREMENT_AT_LEAST
+}
+
+model BadgeDefinition {
+  id                 String        @id @default(uuid())
+  academyId          String
+  academy            Academy       @relation(fields: [academyId], references: [id], onDelete: Cascade)
+  name               String
+  description        String?
+  audience           BadgeAudience @default(STUDENT)
+  kind               BadgeKind     @default(BADGE)
+  scope              BadgeScope
+  // Limits STAGE/CLASS badges to one curriculum; null = any curriculum.
+  curriculumId       String?
+  curriculum         Curriculum?   @relation(fields: [curriculumId], references: [id], onDelete: SetNull)
+  icon               String        @default("award")
+  color              String        @default("#C9A84C")
+  // Designer: medal shape, optional ribbon line ({stage} {level} {class} {month}
+  // placeholders) and an uploaded image (small data URL) that replaces the icon.
+  shape              String        @default("CIRCLE")
+  ribbonText         String?
+  imageData          String?       @db.Text
+  // Certificate print: body text ({student} {badge} {stage} {level} {class} {month}
+  // {date} placeholders) and the signature line.
+  certificateText    String?
+  signerName         String?
+  signerTitle        String?
+  // Optional second signature.
+  signer2Name        String?
+  signer2Title       String?
+  // Academy-set ease of earning: 0 = not set (sorts last), 1 (easiest) – 5 (hardest).
+  // Also decides `color` (light → dark gold, grey for 0) — see badge-difficulty.ts.
+  difficulty         Int           @default(0)
+  // Certificates: level (1 = lowest) of the curriculum's colour group — or of `colorSet`
+  // when there's no curriculum. A valid level overrides `color`; `colorLabel` is its name.
+  colorSet           String?
+  colorLevel         Int?
+  colorLabel         String?
+  // Certificates: metallic gradient instead of a flat colour (frame, ribbon, medal).
+  shine              Boolean       @default(false)
+  // Certificates: corner ornament (FLOURISH | LAUREL | DECO | SASH | NOTCHED | SWOOSH | STEPPED); null = none.
+  cornerStyle        String?
+  // SMALL | MEDIUM | LARGE; null = MEDIUM.
+  cornerSize         String?
+  // Sash / Swoosh: colour of the dark band beside the stripe (#rrggbb); null = near-black.
+  cornerBandColor    String?
+  // Certificates: ribboned rosette seal on the bottom-right corner.
+  showSeal           Boolean       @default(false)
+  // Seal metal as its base hex (gold #c9a84c / silver #a8a9ad / bronze #b0793d); null = gold.
+  sealColor          String?
+  // Seal ribbon tails: 1–3 colours as vertical stripes (e.g. flag colours); [] = the seal metal.
+  sealRibbon         String[]      @default([])
+  // Seal picture from the uploads (data URL) shown instead of the drawn rosette; null = rosette.
+  sealImage          String?
+  // Certificates: what's printed and where. Slots: TOP_LEFT | TOP_RIGHT |
+  // TOP_CENTER (medal only) | BOTTOM_LEFT | BOTTOM_CENTER | BOTTOM_RIGHT; two shown
+  // items can't share one; date and signature only along the bottom.
+  // null = default (date BOTTOM_LEFT, medal BOTTOM_CENTER, signature BOTTOM_RIGHT).
+  showMedal          Boolean       @default(true)
+  medalPosition      String?
+  showDate           Boolean       @default(true)
+  datePosition       String?
+  showSignature      Boolean       @default(true)
+  signaturePosition  String?
+  // Two signers in separate bottom slots (only while the medal isn't in the bottom row).
+  signatureSplit     Boolean       @default(false)
+  signature2Position String?
+  // Certificates: the academy logo as the medal (LIGHT = logoUrl, DARK = logoDarkUrl);
+  // linked, so a new logo shows up. null = icon / imageData.
+  medalLogo          String?
+  isActive           Boolean       @default(true)
+
+  goals  BadgeGoal[]
+  awards BadgeAward[]
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  @@index([academyId])
+}
+
+model BadgeGoal {
+  id           String          @id @default(uuid())
+  definitionId String
+  definition   BadgeDefinition @relation(fields: [definitionId], references: [id], onDelete: Cascade)
+  type         BadgeGoalType
+  params       Json
+
+  @@index([definitionId])
+}
+
+model BadgeAward {
+  id           String          @id @default(uuid())
+  academyId    String
+  definitionId String
+  definition   BadgeDefinition @relation(fields: [definitionId], references: [id], onDelete: Cascade)
+  // "student:<id>" (same key format as squadXL).
+  recipientKey String
+  studentId    String
+  student      Student         @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  // "stage:<id>:class:<id>" | "class:<id>" | "global" — one award per badge per student per context.
+  contextKey  String
+  classId     String?
+  className   String?
+  stageId     String?
+  stageName   String?
+  levelNumber Int?
+
+  awardedAt   DateTime  @default(now()) @db.Timestamptz
+  // Null = earned automatically.
+  awardedById String?
+  // Kept (not deleted) so automatic evaluation never hands it out again.
+  revokedAt   DateTime? @db.Timestamptz
+  revokedById String?
+  // Goal values at award time, for display/audit.
+  metrics     Json?
+  // Colour + level name frozen when awarded (null on rows not stamped yet).
+  color       String?
+  colorLabel  String?
+
+  @@unique([definitionId, recipientKey, contextKey])
+  @@index([studentId])
+  @@index([academyId])
+}
+
+model BadgeImage {
+  id        String   @id @default(uuid())
+  academyId String
+  academy   Academy  @relation(fields: [academyId], references: [id], onDelete: Cascade)
+  imageData String
+  // sha256 of imageData: the same picture is stored once per academy.
+  hash      String
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  @@unique([academyId, hash])
+}
